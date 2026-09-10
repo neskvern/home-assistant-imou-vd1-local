@@ -227,6 +227,53 @@ def strip_transport_framing(buffer):
     return b"".join(parts)
 
 
+# A DHAV frame starts with the b"DHAV" tag, carries its packet type in
+# the next byte, and its total length (header + body + 8-byte b"dhav"
+# tail) as a little-endian uint32 at offset 12.
+DHAV_MAGIC = b"DHAV"
+DHAV_HEADER_SIZE = 16
+DHAV_TYPE_KEYFRAME = 0xFC
+
+
+def dhav_keyframe_offset(payload, newest=False):
+    """Offset of a video keyframe in payload - the first one, or with
+    newest=True the last one - or None if there isn't one. Callers use
+    this to resync a consumer that has fallen behind, so None must
+    always mean "don't resync" and never "throw this away": anything
+    unrecognised on the wire has to degrade to passing bytes through
+    untouched, not to a dead stream.
+
+    Nothing guarantees the caller's slice begins on a DHAV boundary, so
+    a mismatched tag is a cue to scan forward for the next one rather
+    than to give up - a resync only needs *a* keyframe, not a complete
+    parse of everything before it."""
+    found = None
+    pos = 0
+    end = len(payload)
+
+    while pos + DHAV_HEADER_SIZE <= end:
+        if payload[pos:pos + 4] != DHAV_MAGIC:
+            pos = payload.find(DHAV_MAGIC, pos)
+            if pos == -1:
+                break
+
+            continue
+
+        if payload[pos + 4] == DHAV_TYPE_KEYFRAME:
+            if not newest:
+                return pos
+
+            found = pos
+
+        frame_len = int.from_bytes(payload[pos + 12:pos + 16], "little")
+        # A length too short to even cover its own header is garbage
+        # (most likely a b"DHAV" byte sequence inside frame data), so
+        # step past the tag and go looking for the real next one.
+        pos += frame_len if frame_len >= DHAV_HEADER_SIZE else 4
+
+    return found
+
+
 def open_http_connection(host, port, username, password, channel, stream):
     """Open, Digest-authenticate, and PLAY one HTTP/8086 realmonitor.xav
     connection, then read the SDP. Returns (sock, buffer, ping_path):
